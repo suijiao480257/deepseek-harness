@@ -1,6 +1,14 @@
 /** Launch the Desktop profile through the Web application and report its URL to Electron. */
 
+import { enableCompileCache } from 'node:module'
 import { delimiter, isAbsolute, join } from 'node:path'
+
+// Persist V8 bytecode compilation artifacts across Desktop Host restarts unless explicitly disabled.
+try {
+  if (process.env.NODE_DISABLE_COMPILE_CACHE !== '1') enableCompileCache()
+} catch {
+  // Best-effort startup optimization; ignore read-only or restricted cache directories.
+}
 import { parseArgs } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import type { PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'

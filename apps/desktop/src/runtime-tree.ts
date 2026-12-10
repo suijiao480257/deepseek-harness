@@ -1,7 +1,7 @@
 /** Relocatable, integrity-recorded production packages carried by one Desktop release. */
 
 import { createHash } from 'node:crypto'
-import { lstatSync, readdirSync, readFile, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFile, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { valid } from 'semver'
@@ -10,6 +10,9 @@ import { parseDesktopRelease, type DesktopRelease } from './release.ts'
 
 /** Descriptor at the root of the immutable Desktop resource tree. */
 export const DESKTOP_RUNTIME_FILE = 'desktop-runtime.json'
+
+/** Compact runtime header (omitting the ~20k file integrity list) for fast startup validation. */
+export const DESKTOP_RUNTIME_META_FILE = 'desktop-runtime-meta.json'
 
 /** Host-owned package available to external plugins through a directory link. */
 export interface DesktopSharedPackage {
@@ -63,7 +66,7 @@ function runtimeFiles(root: string): { path: string; name: string }[] {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const path = join(directory, entry.name)
       const name = relative(root, path).split(sep).join('/')
-      if (name === DESKTOP_RUNTIME_FILE) continue
+      if (name === DESKTOP_RUNTIME_FILE || name === DESKTOP_RUNTIME_META_FILE) continue
       if (entry.isDirectory()) visit(path)
       else if (entry.isFile()) files.push({ path, name })
       else throw new Error(`desktop runtime: unsupported filesystem entry ${name}`)
@@ -163,19 +166,41 @@ function runtimeMetadata(
 }
 
 function writeRuntimeDescriptor(root: string, descriptor: DesktopRuntimeDescriptor): DesktopRuntimeDescriptor {
-  writeFileSync(join(root, DESKTOP_RUNTIME_FILE), `${JSON.stringify(descriptor, undefined, 2)}\n`)
+  const serialized = `${JSON.stringify(descriptor, undefined, 2)}\n`
+  writeFileSync(join(root, DESKTOP_RUNTIME_FILE), serialized)
+  const meta = {
+    schemaVersion: descriptor.schemaVersion,
+    release: descriptor.release,
+    platform: descriptor.platform,
+    arch: descriptor.arch,
+    sharedPackages: descriptor.sharedPackages,
+    descriptorSize: Buffer.byteLength(serialized, 'utf8'),
+  }
+  writeFileSync(join(root, DESKTOP_RUNTIME_META_FILE), `${JSON.stringify(meta)}\n`)
   return descriptor
 }
 
-/**
- * Read packaged metadata and check shared package records.
- * @param root - Current application's runtime resources.
- * @returns Runtime metadata whose release compatibility is verified during packaging.
- */
-export function readDesktopRuntime(root: string): DesktopRuntimeDescriptor {
-  const value: unknown = JSON.parse(readFileSync(join(root, DESKTOP_RUNTIME_FILE), 'utf8'))
+/** Options controlling whether {@link readDesktopRuntime} loads the full file-integrity list. */
+export interface ReadDesktopRuntimeOptions {
+  /**
+   * When `false`, prefer the compact {@link DESKTOP_RUNTIME_META_FILE} (~40 KB)
+   * with stat-validated memoization and return an empty `files` array instead of
+   * parsing ~20,000 SHA-256 entries on every startup. Defaults to `true`.
+   */
+  readonly includeFiles?: boolean
+}
+
+const runtimeMetaCache = new Map<string, {
+  readonly mtimeMs: number
+  readonly size: number
+  readonly descriptorSize: number
+  readonly descriptorMtimeMs: number
+  readonly value: DesktopRuntimeDescriptor
+}>()
+
+function parseDesktopRuntimeHeader(value: unknown, requireFiles: boolean): DesktopRuntimeDescriptor {
   if (!record(value) || typeof value.platform !== 'string' || typeof value.arch !== 'string'
-    || !Array.isArray(value.sharedPackages) || !Array.isArray(value.files)) {
+    || !Array.isArray(value.sharedPackages) || (requireFiles && !Array.isArray(value.files))) {
     throw new Error('desktop runtime: invalid descriptor')
   }
   if (!record(value.release) || typeof value.release.version !== 'string'
@@ -193,7 +218,7 @@ export function readDesktopRuntime(root: string): DesktopRuntimeDescriptor {
   if (new Set(sharedPackages.map(entry => entry.name)).size !== sharedPackages.length) {
     throw new Error('desktop runtime: duplicate shared package')
   }
-  const files = value.files as DesktopRuntimeFile[]
+  const files = requireFiles ? (value.files as DesktopRuntimeFile[]) : []
   for (const name of ['@deepseek-ai/dsh', DESKTOP_HOST_PACKAGE]) {
     if (sharedPackages.find(entry => entry.name === name)?.version !== release.version) {
       throw new Error(`desktop runtime: missing or mismatched ${name}`)
@@ -201,6 +226,73 @@ export function readDesktopRuntime(root: string): DesktopRuntimeDescriptor {
   }
   return { schemaVersion: value.schemaVersion as 1, release, platform: value.platform as NodeJS.Platform,
     arch: value.arch, sharedPackages, files }
+}
+
+/**
+ * Read packaged metadata and check shared package records.
+ * @param root - Current application's runtime resources.
+ * @param options - Pass `{ includeFiles: false }` on startup paths that only inspect release and shared package metadata.
+ * @returns Runtime metadata whose release compatibility is verified during packaging.
+ */
+export function readDesktopRuntime(root: string, options?: ReadDesktopRuntimeOptions): DesktopRuntimeDescriptor {
+  if (options?.includeFiles === false) {
+    const fullPath = join(root, DESKTOP_RUNTIME_FILE)
+    const fullStat = statSync(fullPath)
+    const metaPath = join(root, DESKTOP_RUNTIME_META_FILE)
+    if (existsSync(metaPath)) {
+      const metaStat = statSync(metaPath)
+      const cached = runtimeMetaCache.get(metaPath)
+      if (cached !== undefined && cached.mtimeMs === metaStat.mtimeMs && cached.size === metaStat.size
+        && cached.descriptorSize === fullStat.size && cached.descriptorMtimeMs === fullStat.mtimeMs) {
+        return cached.value
+      }
+      const raw: unknown = JSON.parse(readFileSync(metaPath, 'utf8'))
+      if (record(raw) && raw.descriptorSize === fullStat.size) {
+        const parsed = parseDesktopRuntimeHeader(raw, false)
+        runtimeMetaCache.set(metaPath, {
+          mtimeMs: metaStat.mtimeMs,
+          size: metaStat.size,
+          descriptorSize: fullStat.size,
+          descriptorMtimeMs: fullStat.mtimeMs,
+          value: parsed,
+        })
+        return parsed
+      }
+    }
+    const cachedFull = runtimeMetaCache.get(fullPath)
+    if (cachedFull !== undefined && cachedFull.mtimeMs === fullStat.mtimeMs && cachedFull.size === fullStat.size) {
+      return cachedFull.value
+    }
+    const raw: unknown = JSON.parse(readFileSync(fullPath, 'utf8'))
+    const parsed = parseDesktopRuntimeHeader(raw, true)
+    const headerOnly: DesktopRuntimeDescriptor = { ...parsed, files: [] }
+    runtimeMetaCache.set(fullPath, {
+      mtimeMs: fullStat.mtimeMs,
+      size: fullStat.size,
+      descriptorSize: fullStat.size,
+      descriptorMtimeMs: fullStat.mtimeMs,
+      value: headerOnly,
+    })
+    return headerOnly
+  }
+  const value: unknown = JSON.parse(readFileSync(join(root, DESKTOP_RUNTIME_FILE), 'utf8'))
+  return parseDesktopRuntimeHeader(value, true)
+}
+
+function runtimeFilesEqual(
+  expected: readonly DesktopRuntimeFile[],
+  actual: readonly DesktopRuntimeFile[],
+  compareExecutable: boolean,
+): boolean {
+  if (expected.length !== actual.length) return false
+  for (let i = 0; i < expected.length; i += 1) {
+    const a = expected[i]
+    const b = actual[i]
+    if (a === undefined || b === undefined) return false
+    if (a.path !== b.path || a.bytes !== b.bytes || a.sha256 !== b.sha256) return false
+    if (compareExecutable && a.executable !== b.executable) return false
+  }
+  return true
 }
 
 /**
@@ -229,9 +321,7 @@ export async function verifyDesktopRuntime(
   }
   const actual = await inventoryRuntimeConcurrently(root)
   // Windows has no portable Unix executable permission bits.
-  const comparable = (items: readonly DesktopRuntimeFile[]): unknown => process.platform === 'win32'
-    ? items.map(({ executable: _executable, ...item }) => item) : items
-  if (JSON.stringify(comparable(descriptor.files)) !== JSON.stringify(comparable(actual))) {
+  if (!runtimeFilesEqual(descriptor.files, actual, process.platform !== 'win32')) {
     throw new Error('desktop runtime: integrity verification failed')
   }
   return descriptor

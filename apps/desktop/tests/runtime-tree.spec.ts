@@ -128,3 +128,15 @@ it('verifies recorded executable permissions only on Unix', async () => {
 it.each(['../outside', '/absolute', 'C:/absolute', 'a\\b', 'a//b', './a'])('rejects nonportable path %s', (path) => {
   expect(() => runtimePath('/runtime', path)).toThrow(/invalid relative path/u)
 })
+
+it('reads compact metadata without parsing the files array and still detects descriptor tampering', () => {
+  const dsh = join(fixture(), 'dsh')
+  const compact = readDesktopRuntime(dsh, { includeFiles: false })
+  expect(compact.release.version).toBe('1.0.0')
+  expect(compact.files).toEqual([])
+  // Repeated call hits stat-validated cache.
+  expect(readDesktopRuntime(dsh, { includeFiles: false })).toBe(compact)
+  // Tampering with desktop-runtime.json invalidates the compact header and fails loud.
+  writeFileSync(join(dsh, DESKTOP_RUNTIME_FILE), '{corrupt')
+  expect(() => readDesktopRuntime(dsh, { includeFiles: false })).toThrow()
+})

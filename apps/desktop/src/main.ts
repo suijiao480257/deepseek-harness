@@ -1,6 +1,14 @@
 /** Electron shell: desktop project ownership, custom protocol, windows, and lifecycle. */
 
+import { enableCompileCache } from 'node:module'
 import { installFileActions } from './file-actions.ts'
+
+// Enable persistent V8 bytecode cache for faster Desktop shell cold starts.
+try {
+  if (process.env.NODE_DISABLE_COMPILE_CACHE !== '1') enableCompileCache()
+} catch {
+  // Best-effort startup optimization; ignore restricted environments.
+}
 import { configurationFailure, channelSaveFailure, configurationMessage } from './update-configuration.ts'
 import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
 import { DesktopUpdateSettings, type DesktopUpdateConfigVersion } from './update-settings.ts'
@@ -740,8 +748,9 @@ async function main(): Promise<void> {
   }
   const updateChannel = initialChannel.kind === 'ready' ? initialChannel.channel : 'stable'
   let cachedBundledDshVersion: string | undefined
-  const readBundledDshVersion = (): string =>
-    cachedBundledDshVersion ??= app.isPackaged ? readDesktopRuntime(resources.dsh).release.version : app.getVersion()
+  const readBundledDshVersion = (): string => cachedBundledDshVersion ??= app.isPackaged
+    ? readDesktopRuntime(resources.dsh, { includeFiles: false }).release.version
+    : app.getVersion()
   const updates = new DesktopUpdateCoordinator(
     publishUpdate,
     async () => {
