@@ -168,10 +168,15 @@ export function startConnection(
   let syncChain: Promise<void> = Promise.resolve()
   let settling: Promise<void> = Promise.resolve()
   let reconnectTimer: NodeJS.Timeout | undefined
+  let idleTimer: NodeJS.Timeout | undefined
+  let hibernated = false
+  let activeCalls = 0
+  let wakePromise: Promise<void> | undefined
   let failedAttempts = 0
   let closureFailure: McpCloseResult | undefined
   let checkingCredentials: Promise<void> | undefined
   let credentialsDirty = false
+  const idleDisconnectMs = config.idleDisconnectMs
   const isCurrent = (record: Generation): boolean => !disposed && current === record && !record.wire.lifetime.signal.aborted
 
   async function resolveBinding(signal: AbortSignal): Promise<{ config: Config; grant?: McpOAuthGrant }> {
@@ -199,6 +204,51 @@ export function startConnection(
   function stopTimers(): void {
     clearTimeout(reconnectTimer)
     reconnectTimer = undefined
+    clearTimeout(idleTimer)
+    idleTimer = undefined
+  }
+
+  function armIdleTimer(): void {
+    if (idleDisconnectMs === undefined || isStopped() || hibernated || activeCalls > 0) return
+    const record = current
+    if (record?.connectedAt === undefined || record.expired !== undefined) return
+    clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      idleTimer = undefined
+      if (isStopped() || activeCalls > 0 || current !== record || record.connectedAt === undefined || record.expired !== undefined) return
+      hibernated = true
+      current = undefined
+      ctx.logger.info(`${label}: idle for ${idleDisconnectMs}ms; hibernating transport while retaining tool definitions`)
+      settling = close(record).then(() => undefined)
+    }, idleDisconnectMs)
+    idleTimer.unref()
+  }
+
+  async function ensureAwake(signal: AbortSignal): Promise<boolean> {
+    if (idleDisconnectMs === undefined) return false
+    clearTimeout(idleTimer)
+    idleTimer = undefined
+    if (!hibernated && current?.connectedAt !== undefined) return false
+    if (!hibernated) return false
+    signal.throwIfAborted()
+    if (wakePromise === undefined) {
+      const wait = (async () => {
+        await settling
+        if (isStopped()) return
+        hibernated = false
+        await connectGeneration()
+      })().finally(() => {
+        wakePromise = undefined
+      })
+      wakePromise = wait
+      settling = wait
+    }
+    await wakePromise
+    signal.throwIfAborted()
+    if (current?.connectedAt === undefined) {
+      throw new McpToolError(`${label}: server failed to wake from idle hibernation`, 'MCP_SERVER_UNAVAILABLE')
+    }
+    return true
   }
 
   function clearTools(): void {
@@ -236,7 +286,29 @@ export function startConnection(
           serverName: config.serverName,
           toolCallTimeoutMs: config.toolCallTimeoutMs,
           signal,
-          recovery: { refusal: error => refusal(record, error), publish: (next) => { sends = next } },
+          recovery: {
+            refusal: error => refusal(record, error),
+            publish: (next) => { sends = next },
+            ...idleDisconnectMs === undefined ? {} : {
+              beforeCall: async (callSignal: AbortSignal) => {
+                activeCalls++
+                clearTimeout(idleTimer)
+                idleTimer = undefined
+                try {
+                  const reconnected = await ensureAwake(callSignal)
+                  return reconnected ? sends : undefined
+                } catch (error) {
+                  activeCalls--
+                  armIdleTimer()
+                  throw error
+                }
+              },
+              afterCall: () => {
+                activeCalls = Math.max(0, activeCalls - 1)
+                armIdleTimer()
+              },
+            },
+          },
           ...binding.redacting ? { redact: (text: string) => binding.redact(text) } : {},
           ...loader === undefined ? {} : { loader },
           registrar: status,
@@ -468,6 +540,7 @@ export function startConnection(
       record.connectedAt = Date.now()
       status.update({ state: 'connected', toolCount: loader?.size ?? disposers.size, connectedAt: record.connectedAt })
       readiness.resolve({})
+      armIdleTimer()
       if (failedAttempts > 0) ctx.logger.info(`${label}: reconnected and re-synced tools (attempt ${failedAttempts}/${policy.maxAttempts})`)
     } catch (error) {
       if (current !== record) return
@@ -499,37 +572,46 @@ export function startConnection(
     instructions: () => serverInstructions,
     resources: {
       async request(request, exec): Promise<JsonValue> {
-        const record = current
-        if (record?.connectedAt === undefined) throw new McpToolError(`${label}: server is disconnected`, 'MCP_SERVER_UNAVAILABLE')
+        activeCalls++
+        clearTimeout(idleTimer)
+        idleTimer = undefined
         try {
-          return await record.wire.run(async (signal) => {
-            const options = { signal: AbortSignal.any([signal, exec.signal]), timeout: config.toolCallTimeoutMs }
-            const generation = record.wire.client
-            // The SDK answers an unadvertised capability with the same empty page, but
-            // writes a console.debug line to stdout, which the ACP profile reserves for JSON-RPC.
-            const listable = generation.getServerCapabilities()?.resources !== undefined
-            switch (request.method) {
-              case 'resources/list':
-                return listable
-                  ? await generation.listResources(
-                    request.cursor === undefined ? undefined : { cursor: request.cursor }, options,
-                  ) as JsonValue
-                  : { resources: [] }
-              case 'resources/templates/list':
-                return listable
-                  ? await generation.listResourceTemplates(
-                    request.cursor === undefined ? undefined : { cursor: request.cursor }, options,
-                  ) as JsonValue
-                  : { resourceTemplates: [] }
-              case 'resources/read': return await generation.readResource({ uri: request.uri }, options) as JsonValue
-              /* v8 ignore next -- exhaustive over the closed resource request union */
-              default: return assertNever(request)
-            }
-          })
-        } catch (error) {
-          exec.signal.throwIfAborted()
-          throw refusal(record, error)
-            ?? mcpRequestError(error, request.method, binding.redacting ? text => binding.redact(text) : undefined)
+          await ensureAwake(exec.signal)
+          const record = current
+          if (record?.connectedAt === undefined) throw new McpToolError(`${label}: server is disconnected`, 'MCP_SERVER_UNAVAILABLE')
+          try {
+            return await record.wire.run(async (signal) => {
+              const options = { signal: AbortSignal.any([signal, exec.signal]), timeout: config.toolCallTimeoutMs }
+              const generation = record.wire.client
+              // The SDK answers an unadvertised capability with the same empty page, but
+              // writes a console.debug line to stdout, which the ACP profile reserves for JSON-RPC.
+              const listable = generation.getServerCapabilities()?.resources !== undefined
+              switch (request.method) {
+                case 'resources/list':
+                  return listable
+                    ? await generation.listResources(
+                      request.cursor === undefined ? undefined : { cursor: request.cursor }, options,
+                    ) as JsonValue
+                    : { resources: [] }
+                case 'resources/templates/list':
+                  return listable
+                    ? await generation.listResourceTemplates(
+                      request.cursor === undefined ? undefined : { cursor: request.cursor }, options,
+                    ) as JsonValue
+                    : { resourceTemplates: [] }
+                case 'resources/read': return await generation.readResource({ uri: request.uri }, options) as JsonValue
+                /* v8 ignore next -- exhaustive over the closed resource request union */
+                default: return assertNever(request)
+              }
+            })
+          } catch (error) {
+            exec.signal.throwIfAborted()
+            throw refusal(record, error)
+              ?? mcpRequestError(error, request.method, binding.redacting ? text => binding.redact(text) : undefined)
+          }
+        } finally {
+          activeCalls = Math.max(0, activeCalls - 1)
+          armIdleTimer()
         }
       },
     },

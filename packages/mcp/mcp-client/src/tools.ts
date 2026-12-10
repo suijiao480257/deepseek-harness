@@ -91,6 +91,14 @@ export interface McpCallRecovery {
    * @param sends - one attempt function per raw tool name.
    */
   publish(sends: ReadonlyMap<string, McpToolSend>): void
+  /**
+   * Optional scale-to-zero hook: invoked before each tool call to cancel idle timers
+   * and transparently reconnect if the transport was hibernated. Returns the live
+   * generation's `sends` map when a reconnect occurred, or `undefined` to use the current send.
+   */
+  beforeCall?(signal: AbortSignal): Promise<ReadonlyMap<string, McpToolSend> | undefined>
+  /** Optional scale-to-zero hook: invoked after each tool call settles to re-arm idle timers. */
+  afterCall?(): void
 }
 
 /**
@@ -262,11 +270,27 @@ export async function syncTools(
       outputSchema: tool.outputSchema,
       taskRequired: tool.execution?.taskSupport === 'required',
       call: async (args, execution) => {
+        const recovery = opts.recovery
+        let activeSend = send
+        if (recovery?.beforeCall !== undefined) {
+          const wokeSends = await recovery.beforeCall(execution.signal)
+          if (wokeSends !== undefined) {
+            const nextSend = wokeSends.get(tool.name)
+            if (nextSend === undefined) {
+              throw new McpToolError(`mcp-client(${opts.serverName}): tool "${tool.name}" is no longer offered after reconnect`, 'MCP_SERVER_UNAVAILABLE')
+            }
+            activeSend = nextSend
+          }
+        }
         try {
-          return await send(args, execution)
-        } catch (error) {
-          if (!(error instanceof McpSessionRefused)) throw error
-          return await sendAgain(tool.name, error, args, execution, opts.toolCallTimeoutMs)
+          try {
+            return await activeSend(args, execution)
+          } catch (error) {
+            if (!(error instanceof McpSessionRefused)) throw error
+            return await sendAgain(tool.name, error, args, execution, opts.toolCallTimeoutMs)
+          }
+        } finally {
+          recovery?.afterCall?.()
         }
       },
     }) })

@@ -1304,4 +1304,34 @@ describe('resolveReconnectPolicy', () => {
     await expect(apply(ctx, stdioConfig({ initialDelayMs: 100, maxDelayMs: 5 })))
       .rejects.toThrow(/initialDelayMs must be less than or equal to maxDelayMs/)
   })
+
+  it('hibernates idle transport after idleDisconnectMs and transparently wakes on next tool call', async () => {
+    const ctx = await mountRegistry()
+    const connectsBefore = mockConnect.mock.calls.length
+    const closesBefore = mockClose.mock.calls.length
+    mockListTools.mockResolvedValue({
+      tools: [{ name: 'echo', description: 'Echo text', inputSchema: { type: 'object', properties: {} } }],
+    })
+    mockCallTool.mockResolvedValue({ content: [{ type: 'text', text: 'woke-ok' }] })
+
+    await apply(ctx, { ...stdioConfig(), idleDisconnectMs: 30 })
+    expect(mockConnect.mock.calls.length - connectsBefore).toBe(1)
+    expect(ctx.tools.get('mcp__srv__echo')).toBeDefined()
+
+    // Wait for idle hibernation to close the underlying transport while keeping tool registered.
+    await new Promise(resolve => setTimeout(resolve, 80))
+    expect(mockClose.mock.calls.length - closesBefore).toBe(1)
+    expect(ctx.tools.get('mcp__srv__echo')).toBeDefined()
+
+    // Next tool call transparently reconnects and succeeds.
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal,
+      callId: brandString<ToolCallId>('wake-1'),
+      name: 'mcp__srv__echo',
+      arguments: {},
+    })
+    expect(result.isError).toBe(false)
+    expect(mockConnect.mock.calls.length - connectsBefore).toBe(2)
+    expect(JSON.stringify(result.content)).toContain('woke-ok')
+  })
 })

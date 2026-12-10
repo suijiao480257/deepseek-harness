@@ -94,6 +94,12 @@ export interface StdioConfig {
   toolLoading: 'eager' | 'on-demand'
   /** Maximum characters of each tool's summary in an on-demand server's prompt catalog (default 160). */
   catalogDescriptionMaxLength: number
+  /**
+   * Optional idle timeout in milliseconds after which the underlying MCP transport
+   * (and stdio child process) is closed to reclaim memory while keeping registered
+   * tool schemas live. The next tool call or resource request transparently reconnects.
+   */
+  idleDisconnectMs?: number
 }
 
 /** Config for connecting to an MCP server over Streamable HTTP (SSE). */
@@ -130,6 +136,12 @@ export interface StreamableHttpConfig {
   toolLoading: 'eager' | 'on-demand'
   /** Maximum characters of each tool's summary in an on-demand server's prompt catalog (default 160). */
   catalogDescriptionMaxLength: number
+  /**
+   * Optional idle timeout in milliseconds after which the underlying MCP transport
+   * (and stdio child process) is closed to reclaim memory while keeping registered
+   * tool schemas live. The next tool call or resource request transparently reconnects.
+   */
+  idleDisconnectMs?: number
 }
 
 /** Configuration for one stdio or Streamable HTTP MCP server. */
